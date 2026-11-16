@@ -1,7 +1,9 @@
 use crate::renderer::WgpuWrapper;
 use crate::{
     render_resource::{SurfaceTexture, TextureView},
-    renderer::{RenderAdapter, RenderDevice, RenderInstance},
+    renderer::{
+        last_gpu_device_lost, RenderAdapter, RenderAdapterInfo, RenderDevice, RenderInstance,
+    },
     Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
 };
 use bevy_app::{App, Plugin};
@@ -15,7 +17,7 @@ use core::{
     num::NonZero,
     ops::{Deref, DerefMut},
 };
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 use wgpu::{
     SurfaceConfiguration, SurfaceTargetUnsafe, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
@@ -213,6 +215,7 @@ pub fn prepare_windows(
     mut windows: ResMut<ExtractedWindows>,
     mut window_surfaces: ResMut<WindowSurfaces>,
     render_device: Res<RenderDevice>,
+    adapter_info: Res<RenderAdapterInfo>,
     #[cfg(target_os = "linux")] render_instance: Res<RenderInstance>,
 ) {
     for window in windows.windows.values_mut() {
@@ -267,7 +270,14 @@ pub fn prepare_windows(
                 );
             }
             Err(err) => {
-                panic!("Couldn't get swap chain texture, operation unrecoverable: {err}");
+                let report = swapchain_acquire_failure_report(
+                    &err,
+                    window,
+                    &adapter_info,
+                    last_gpu_device_lost(),
+                );
+                error!("{report}");
+                panic!("{report}");
             }
         }
         window.swap_chain_texture_format = Some(surface_data.configuration.format);
@@ -397,5 +407,70 @@ pub fn create_surfaces(
         }
 
         window_surfaces.configured_windows.insert(window.entity);
+    }
+}
+
+fn swapchain_acquire_failure_report(
+    err: &wgpu::SurfaceError,
+    window: &ExtractedWindow,
+    adapter_info: &RenderAdapterInfo,
+    device_lost: Option<(String, String)>,
+) -> String {
+    let device_lost_line = match &device_lost {
+        Some((reason, message)) if message.is_empty() => format!("GPU-Gerät: {reason}"),
+        Some((reason, message)) => format!("GPU-Gerät: {reason} — {message}"),
+        None => "GPU-Gerät: vor diesem Fehler kein Geräteverlust gemeldet".to_string(),
+    };
+    let cause = swapchain_failure_cause(
+        err,
+        device_lost.as_ref().map(|(_, message)| message.as_str()),
+    );
+    format!(
+        "Swapchain-Textur konnte nicht geholt werden: {err}\n\
+         GPU: {name} ({device_type:?}), Treiber: {driver} {driver_info}, Backend: {backend:?}\n\
+         Fenster: {width}x{height}, Present-Mode: {present_mode:?}\n\
+         {device_lost_line}\n\
+         Wahrscheinliche Ursache: {cause}\n\
+         Der Renderer stoppt. Ein verlorenes GPU-Gerät wird nicht neu aufgebaut, weitere Frames würden am selben Fehler scheitern.",
+        name = adapter_info.name,
+        device_type = adapter_info.device_type,
+        driver = adapter_info.driver,
+        driver_info = adapter_info.driver_info,
+        backend = adapter_info.backend,
+        width = window.physical_width,
+        height = window.physical_height,
+        present_mode = window.present_mode,
+    )
+}
+
+fn swapchain_failure_cause(err: &wgpu::SurfaceError, device_message: Option<&str>) -> &'static str {
+    match err {
+        wgpu::SurfaceError::Timeout => {
+            "Die GPU hat etwa eine Sekunde lang kein Bild geliefert. Das passiert bei einem sehr langen Frame, einem Hänger im Treiber oder wenn das Fenster verdeckt oder minimiert ist."
+        }
+        wgpu::SurfaceError::Lost => {
+            "Die Fensteroberfläche ist verloren. Typisch nach Ruhezustand, Monitorwechsel, Schließen des Fensters oder einem Treiber-Reset."
+        }
+        wgpu::SurfaceError::OutOfMemory => "Für das nächste Bild war kein GPU-Speicher mehr frei.",
+        wgpu::SurfaceError::Outdated => {
+            "Die Swapchain passt nicht mehr zum Fenster. Typisch beim Größenwechsel, beim Vollbildwechsel oder wenn der Treiber die Oberfläche als veraltet meldet."
+        }
+        wgpu::SurfaceError::Other => match device_message {
+            Some(message) if message.contains("Out of memory") => {
+                "wgpu hat den Fehler als Geräteverlust gemeldet. Der Text nennt Speichermangel auf der GPU."
+            }
+            Some(message) if message.contains("Unexpected") => {
+                "Der Treiber hat einen Vulkan-Code geliefert, den wgpu nicht als Timeout oder veraltete Oberfläche kennt, und das Gerät daraufhin verworfen. Häufig ein Treiberfehler. Unter Windows auch ein Timeout beim Warten auf das Swapchain-Bild, den wgpu als unerwarteten Gerätefehler wertet. Ebenfalls typisch: Ruhezustand, Alt-Tab, Auflösungswechsel oder ein Windows-TDR, weil ein Frame zu lange auf der GPU lag."
+            }
+            Some(message) if message.contains("lost") || message.contains("Lost") => {
+                "Die GPU hat das Gerät zurückgesetzt. Unter Windows meist ein TDR nach einem zu langen Frame, außerdem Aufwachen aus dem Ruhezustand, ein Monitor- oder Auflösungswechsel oder ein Treiber-Reset."
+            }
+            Some(_) => {
+                "wgpu verpackt den Treiberfehler in diesen Sammeltext, sobald das GPU-Gerät als verloren gilt. Die Gerätezeile darüber ist die konkrete Meldung. Typische Auslöser: TDR, Ruhezustand, Bildschirmwechsel, Alt-Tab, Treiberfehler."
+            }
+            None => {
+                "wgpu liefert diesen Sammelfehler, wenn das Holen des Bildes an einem Gerätefehler scheitert. Ohne Gerätezeile war das Gerät oft schon vorher ungültig. Typisch unter Windows: TDR nach einem zu langen Frame, Aufwachen aus dem Ruhezustand, Wechsel von Auflösung oder Monitor, Alt-Tab aus dem Vollbild, oder ein Fehler im GPU-Treiber."
+            }
+        },
     }
 }

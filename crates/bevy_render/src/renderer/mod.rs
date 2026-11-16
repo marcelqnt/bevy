@@ -17,6 +17,8 @@ use crate::{
     view::{ExtractedWindows, ViewTarget},
 };
 use alloc::sync::Arc;
+use std::sync::Mutex;
+
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{prelude::*, system::SystemState};
 use bevy_platform::time::Instant;
@@ -452,6 +454,8 @@ pub async fn initialize_renderer(
     .await
     .unwrap();
 
+    install_gpu_device_lost_log(&device);
+
     debug!("Configured wgpu adapter Limits: {:#?}", device.limits());
     debug!("Configured wgpu adapter Features: {:#?}", device.features());
 
@@ -659,4 +663,41 @@ enum QueuedCommandBuffer<'w> {
     Task(Box<dyn FnOnce(RenderDevice) -> CommandBuffer + 'w + Send>),
     #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
     Task(Box<dyn FnOnce(RenderDevice) -> CommandBuffer + 'w>),
+}
+
+struct GpuDeviceLostReport {
+    reason: String,
+    message: String,
+}
+
+static GPU_DEVICE_LOST: Mutex<Option<GpuDeviceLostReport>> = Mutex::new(None);
+
+/// Records why wgpu dropped the device, and logs other wgpu errors before they abort.
+///
+/// Device-lost does not go through the normal error callback. `Surface::get_current_texture`
+/// then only returns [`wgpu::SurfaceError::Other`], so the report has to be stored here.
+fn install_gpu_device_lost_log(device: &wgpu::Device) {
+    device.set_device_lost_callback(|reason, message| {
+        let reason = format!("{reason:?}");
+        error!("GPU-Gerät verloren ({reason}): {message}");
+        if let Ok(mut slot) = GPU_DEVICE_LOST.lock() {
+            *slot = Some(GpuDeviceLostReport { reason, message });
+        }
+    });
+
+    device.on_uncaptured_error(Box::new(|err| {
+        let source = std::error::Error::source(&err)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "keine weitere Quelle".to_string());
+        error!("wgpu-Fehler, der Renderer bricht ab: {err}\nQuelle: {source}");
+        panic!("wgpu error: {err}\nQuelle: {source}");
+    }));
+}
+
+pub(crate) fn last_gpu_device_lost() -> Option<(String, String)> {
+    GPU_DEVICE_LOST.lock().ok().and_then(|guard| {
+        guard
+            .as_ref()
+            .map(|report| (report.reason.clone(), report.message.clone()))
+    })
 }
