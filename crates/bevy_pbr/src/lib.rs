@@ -308,6 +308,10 @@ impl Plugin for PbrPlugin {
             return;
         };
 
+        render_app
+            .init_resource::<TransparentSortAnchors>()
+            .init_resource::<TransparentLateGroupViews>();
+
         // Extract the required data from the main world
         render_app
             .add_systems(

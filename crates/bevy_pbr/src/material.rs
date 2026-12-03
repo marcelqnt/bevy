@@ -53,6 +53,7 @@ use bevy_render::{
     view::{ExtractedView, Msaa, RenderVisibilityRanges, RetainedViewEntity},
     Extract,
 };
+use bevy_math::Vec3;
 use bevy_render::{mesh::allocator::MeshAllocator, sync_world::MainEntityHashMap};
 use bevy_render::{texture::FallbackImage, view::RenderVisibleEntities};
 use bevy_shader::{Shader, ShaderDefVal};
@@ -1171,6 +1172,39 @@ pub fn specialize_material_meshes(
         .retain(|retained_view_entity, _| all_views.contains(retained_view_entity));
 }
 
+/// Per-mesh override for the transparent phase.
+///
+/// Distance is the view-space Z of [`Self::anchor`], not the animated mesh
+/// translation. [`Mesh::transparent_sort_offset`](bevy_mesh::Mesh::transparent_sort_offset)
+/// is ignored while an anchor is present.
+#[derive(Clone, Copy)]
+pub struct TransparentSortAnchor {
+    pub anchor: Vec3,
+    /// Identity of the object that owns this mesh. Tie-break between equal distances.
+    pub object: u32,
+    /// Smaller groups are drawn first inside one object. Modules use this to sit
+    /// immediately before their parent.
+    pub group: u32,
+    /// Position in that object's mesh list. Smaller values are drawn first.
+    pub order: u32,
+    /// Drawn after every other transparent mesh in views listed by
+    /// [`TransparentLateGroupViews`].
+    pub late_group: bool,
+}
+
+/// Anchors filled by the main world each extract. Missing entities keep the
+/// default distance sort.
+#[derive(Resource, Default)]
+pub struct TransparentSortAnchors {
+    pub anchors: MainEntityHashMap<TransparentSortAnchor>,
+}
+
+/// Views for which [`TransparentSortAnchor::late_group`] meshes use sort band 1.
+#[derive(Resource, Default)]
+pub struct TransparentLateGroupViews {
+    pub views: HashSet<RetainedViewEntity>,
+}
+
 /// For each view, iterates over all the meshes visible from that view and adds
 /// them to [`BinnedRenderPhase`]s or [`SortedRenderPhase`]s as appropriate.
 pub fn queue_material_meshes(
@@ -1186,6 +1220,8 @@ pub fn queue_material_meshes(
     mut transparent_render_phases: ResMut<ViewSortedRenderPhases<Transparent3d>>,
     views: Query<(&ExtractedView, &RenderVisibleEntities)>,
     specialized_material_pipeline_cache: ResMut<SpecializedMaterialPipelineCache>,
+    transparent_sort_anchors: Res<TransparentSortAnchors>,
+    transparent_late_group_views: Res<TransparentLateGroupViews>,
 ) {
     for (view, visible_entities) in &views {
         let (
@@ -1319,13 +1355,44 @@ pub fn queue_material_meshes(
                     );
                 }
                 RenderPhaseType::Transparent => {
-                    let distance = rangefinder.distance_translation(&mesh_instance.translation)
-                        + mesh.transparent_sort_offset;
+                    let (distance, sort_band, sort_object, sort_group, sort_order) =
+                        match transparent_sort_anchors.anchors.get(visible_entity) {
+                            Some(anchor) => {
+                                let sort_band = if anchor.late_group
+                                    && transparent_late_group_views
+                                        .views
+                                        .contains(&view.retained_view_entity)
+                                {
+                                    1
+                                } else {
+                                    0
+                                };
+                                (
+                                    rangefinder.distance_translation(&anchor.anchor),
+                                    sort_band,
+                                    anchor.object,
+                                    anchor.group,
+                                    anchor.order,
+                                )
+                            }
+                            None => (
+                                rangefinder.distance_translation(&mesh_instance.translation)
+                                    + mesh.transparent_sort_offset,
+                                0,
+                                0,
+                                0,
+                                0,
+                            ),
+                        };
                     transparent_phase.add(Transparent3d {
                         entity: (*render_entity, *visible_entity),
                         draw_function,
                         pipeline: pipeline_id,
                         distance,
+                        sort_band,
+                        sort_object,
+                        sort_group,
+                        sort_order,
                         batch_range: 0..1,
                         extra_index: PhaseItemExtraIndex::None,
                         indexed: index_slab.is_some(),

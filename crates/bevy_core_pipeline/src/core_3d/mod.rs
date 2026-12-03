@@ -542,7 +542,19 @@ impl CachedRenderPipelinePhaseItem for Transmissive3d {
 }
 
 pub struct Transparent3d {
+    /// View-space Z of the sort anchor. Larger values are closer to the camera
+    /// and are drawn later.
     pub distance: f32,
+    /// Compared before [`Self::distance`]. Smaller bands are drawn first.
+    pub sort_band: i32,
+    /// Compared after [`Self::distance`] and before [`Self::sort_group`].
+    /// Keeps the meshes of one object together when their distances tie.
+    pub sort_object: u32,
+    /// Compared after [`Self::sort_object`] and before [`Self::sort_order`].
+    /// Smaller groups are drawn first, so a child can sit immediately before its parent.
+    pub sort_group: u32,
+    /// Compared last. Smaller values are drawn first.
+    pub sort_order: u32,
     pub pipeline: CachedRenderPipelineId,
     pub entity: (Entity, MainEntity),
     pub draw_function: DrawFunctionId,
@@ -591,16 +603,25 @@ impl PhaseItem for Transparent3d {
 
 impl SortedPhaseItem for Transparent3d {
     // NOTE: Values increase towards the camera. Back-to-front ordering for transparent means we need an ascending sort.
-    type SortKey = FloatOrd;
+    // Band comes first so a caller can pin a group (for example the occupied vehicle) after every other mesh.
+    // Object id keeps one object contiguous when anchors share a distance.
+    // Group splits that object so attached modules draw immediately before the parent meshes.
+    type SortKey = (i32, FloatOrd, u32, u32, u32);
 
     #[inline]
     fn sort_key(&self) -> Self::SortKey {
-        FloatOrd(self.distance)
+        (
+            self.sort_band,
+            FloatOrd(self.distance),
+            self.sort_object,
+            self.sort_group,
+            self.sort_order,
+        )
     }
 
     #[inline]
     fn sort(items: &mut [Self]) {
-        radsort::sort_by_key(items, |item| item.distance);
+        items.sort_by_key(Self::sort_key);
     }
 
     #[inline]
