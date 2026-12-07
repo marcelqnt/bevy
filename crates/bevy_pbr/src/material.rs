@@ -1187,7 +1187,11 @@ pub struct TransparentSortAnchor {
     pub group: u32,
     /// Position in that object's mesh list. Smaller values are drawn first.
     pub order: u32,
-    /// Drawn after every other transparent mesh in views listed by
+    /// Compared before distance. Smaller bands are drawn first.
+    /// [`Self::late_group`] replaces this with 1 for the views in
+    /// [`TransparentLateGroupViews`].
+    pub band: i32,
+    /// Drawn in sort band 1, after band 0, for views listed by
     /// [`TransparentLateGroupViews`].
     pub late_group: bool,
 }
@@ -1199,7 +1203,8 @@ pub struct TransparentSortAnchors {
     pub anchors: MainEntityHashMap<TransparentSortAnchor>,
 }
 
-/// Views for which [`TransparentSortAnchor::late_group`] meshes use sort band 1.
+/// Views for which [`TransparentSortAnchor::late_group`] meshes use sort band 1
+/// instead of [`TransparentSortAnchor::band`].
 #[derive(Resource, Default)]
 pub struct TransparentLateGroupViews {
     pub views: HashSet<RetainedViewEntity>,
@@ -1365,7 +1370,7 @@ pub fn queue_material_meshes(
                                 {
                                     1
                                 } else {
-                                    0
+                                    anchor.band
                                 };
                                 (
                                     rangefinder.distance_translation(&anchor.anchor),

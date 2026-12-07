@@ -268,15 +268,22 @@ pub fn extract_clusters(
             .sum();
         let mut data = Vec::with_capacity(clusters.clusterable_objects.len() + entity_count);
         for cluster_objects in &clusters.clusterable_objects {
-            data.push(ExtractedClusterableObjectElement::ClusterHeader(
-                cluster_objects.counts,
-            ));
-            for clusterable_entity in &cluster_objects.entities {
+            // A missing render entity must shrink the type counts. Otherwise the
+            // shader walks into the next light's index for one frame.
+            let mut counts = cluster_objects.counts;
+            let mut kept = Vec::with_capacity(cluster_objects.entities.len());
+            for (index, clusterable_entity) in cluster_objects.entities.iter().enumerate() {
                 if let Ok(entity) = mapper.get(*clusterable_entity) {
-                    data.push(ExtractedClusterableObjectElement::ClusterableObjectEntity(
-                        entity,
-                    ));
+                    kept.push(entity);
+                } else if let Some(bucket) = cluster_bucket(index, &cluster_objects.counts) {
+                    decrement_cluster_bucket(&mut counts, bucket);
                 }
+            }
+            data.push(ExtractedClusterableObjectElement::ClusterHeader(counts));
+            for entity in kept {
+                data.push(ExtractedClusterableObjectElement::ClusterableObjectEntity(
+                    entity,
+                ));
             }
         }
 
@@ -309,29 +316,84 @@ pub fn prepare_clusters(
             ViewClusterBindings::new(mesh_pipeline.clustered_forward_buffer_binding_type);
         view_clusters_bindings.clear();
 
-        for record in &extracted_clusters.data {
-            match record {
-                ExtractedClusterableObjectElement::ClusterHeader(counts) => {
-                    let offset = view_clusters_bindings.n_indices();
-                    view_clusters_bindings.push_offset_and_counts(offset, counts);
+        let mut pending_counts: Option<ClusterableObjectCounts> = None;
+        let mut pending_entities = Vec::new();
+        let mut index_lists_full = false;
+
+        let flush_cluster =
+            |bindings: &mut ViewClusterBindings,
+             counts: ClusterableObjectCounts,
+             entities: &[Entity],
+             index_lists_full: &mut bool| {
+                if *index_lists_full {
+                    let offset = bindings.n_indices();
+                    bindings.push_offset_and_counts(offset, &ClusterableObjectCounts::default());
+                    return;
                 }
-                ExtractedClusterableObjectElement::ClusterableObjectEntity(entity) => {
+
+                let mut adjusted = counts;
+                let mut resolved = Vec::with_capacity(entities.len());
+                for (index, entity) in entities.iter().enumerate() {
                     if let Some(clusterable_object_index) =
                         global_clusterable_object_meta.entity_to_index.get(entity)
                     {
-                        if view_clusters_bindings.n_indices() >= ViewClusterBindings::MAX_INDICES
+                        if bindings.n_indices() + resolved.len() >= ViewClusterBindings::MAX_INDICES
                             && !supports_storage_buffers
                         {
                             warn!(
                                 "Clusterable object index lists are full! The clusterable \
                                  objects in the view are present in too many clusters."
                             );
+                            *index_lists_full = true;
+                            for rest in index..entities.len() {
+                                if let Some(bucket) = cluster_bucket(rest, &counts) {
+                                    decrement_cluster_bucket(&mut adjusted, bucket);
+                                }
+                            }
                             break;
                         }
-                        view_clusters_bindings.push_index(*clusterable_object_index);
+                        resolved.push(*clusterable_object_index);
+                    } else if let Some(bucket) = cluster_bucket(index, &counts) {
+                        // Light left the GPU list (hidden this frame) but is still
+                        // counted. Dropping it without shrinking the count makes
+                        // the shader read the next light's index.
+                        decrement_cluster_bucket(&mut adjusted, bucket);
                     }
                 }
+
+                let offset = bindings.n_indices();
+                bindings.push_offset_and_counts(offset, &adjusted);
+                for clusterable_object_index in resolved {
+                    bindings.push_index(clusterable_object_index);
+                }
+            };
+
+        for record in &extracted_clusters.data {
+            match record {
+                ExtractedClusterableObjectElement::ClusterHeader(counts) => {
+                    if let Some(counts) = pending_counts.take() {
+                        flush_cluster(
+                            &mut view_clusters_bindings,
+                            counts,
+                            &pending_entities,
+                            &mut index_lists_full,
+                        );
+                        pending_entities.clear();
+                    }
+                    pending_counts = Some(*counts);
+                }
+                ExtractedClusterableObjectElement::ClusterableObjectEntity(entity) => {
+                    pending_entities.push(*entity);
+                }
             }
+        }
+        if let Some(counts) = pending_counts {
+            flush_cluster(
+                &mut view_clusters_bindings,
+                counts,
+                &pending_entities,
+                &mut index_lists_full,
+            );
         }
 
         view_clusters_bindings.write_buffers(render_device, &render_queue);
@@ -558,6 +620,42 @@ impl ViewClusterBuffers {
 //
 // NOTE: On platforms that use this function, we don't cluster light probes, so
 // the number of light probes is irrelevant.
+/// Bucket of `index` in a cluster entity list ordered point, spot, bar, probe, volume, decal.
+fn cluster_bucket(index: usize, counts: &ClusterableObjectCounts) -> Option<usize> {
+    let mut cursor = 0usize;
+    for (bucket, count) in [
+        counts.point_lights,
+        counts.spot_lights,
+        counts.bar_lights,
+        counts.reflection_probes,
+        counts.irradiance_volumes,
+        counts.decals,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let count = count as usize;
+        if index < cursor + count {
+            return Some(bucket);
+        }
+        cursor += count;
+    }
+    None
+}
+
+fn decrement_cluster_bucket(counts: &mut ClusterableObjectCounts, bucket: usize) {
+    let slot = match bucket {
+        0 => &mut counts.point_lights,
+        1 => &mut counts.spot_lights,
+        2 => &mut counts.bar_lights,
+        3 => &mut counts.reflection_probes,
+        4 => &mut counts.irradiance_volumes,
+        5 => &mut counts.decals,
+        _ => return,
+    };
+    *slot = slot.saturating_sub(1);
+}
+
 fn pack_offset_and_counts(offset: usize, point_count: u32, spot_count: u32) -> u32 {
     ((offset as u32 & CLUSTER_OFFSET_MASK) << (CLUSTER_COUNT_SIZE * 2))
         | ((point_count & CLUSTER_COUNT_MASK) << CLUSTER_COUNT_SIZE)
@@ -586,5 +684,26 @@ impl Default for GpuClusterOffsetsAndCountsUniform {
         Self {
             data: Box::new([UVec4::ZERO; ViewClusterBindings::MAX_UNIFORM_ITEMS]),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropped_point_light_stays_in_its_own_bucket() {
+        let counts = ClusterableObjectCounts {
+            point_lights: 2,
+            spot_lights: 1,
+            ..ClusterableObjectCounts::default()
+        };
+        let mut adjusted = counts;
+        let dropped = cluster_bucket(1, &counts).expect("second point light");
+        decrement_cluster_bucket(&mut adjusted, dropped);
+        assert_eq!(dropped, 0);
+        assert_eq!(adjusted.point_lights, 1);
+        assert_eq!(adjusted.spot_lights, 1);
+        assert_eq!(cluster_bucket(2, &counts), Some(1));
     }
 }
