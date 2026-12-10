@@ -18,7 +18,7 @@
 #import bevy_pbr::mesh_view_bindings::{globals, lights, view, clusterable_objects}
 #import bevy_pbr::mesh_view_types::{
     DIRECTIONAL_LIGHT_FLAGS_VOLUMETRIC_BIT,
-    POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT,
+    clusterable_shadow_visible,
     POINT_LIGHT_FLAGS_VOLUMETRIC_BIT,
     POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE,
     ClusterableObject,
@@ -347,7 +347,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
             var local_light_attenuation = distance_atten;
             if (i < clusterable_object_index_ranges.first_spot_light_index_offset) {
                 var shadow: f32 = 1.0;
-                if (((*light).flags & POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
+                if (clusterable_shadow_visible((*light).flags, lights.artificial_light_shadows)) {
                     shadow = fetch_point_shadow_without_normal(light_id, vec4(P_world, 1.0));
                 }
                 local_light_attenuation *= shadow;
@@ -374,7 +374,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
                 );
 
                 var shadow: f32 = 1.0;
-                if (((*light).flags & POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
+                if (clusterable_shadow_visible((*light).flags, lights.artificial_light_shadows)) {
                     shadow = fetch_spot_shadow_without_normal(light_id, vec4(P_world, 1.0));
                 }
                 local_light_attenuation *= spot_attenuation * shadow;

@@ -29,6 +29,7 @@ const POINT_LIGHT_FLAGS_VOLUMETRIC_BIT: u32                         = 1u << 2u;
 const POINT_LIGHT_FLAGS_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE_BIT: u32   = 1u << 3u;
 const POINT_LIGHT_FLAGS_BAR_LIGHT_BIT: u32                          = 1u << 4u;
 const POINT_LIGHT_FLAGS_USES_BACKED_SHADOWS_BIT: u32                = 1u << 5u;
+const POINT_LIGHT_FLAGS_SCENERY_LIGHT_BIT: u32                      = 1u << 6u;
 // bits 8..16 encode ambient_minimum as an 8-bit normalized value in [0, 1].
 // bits 16..24 encode cone_minimum_intensity as an 8-bit normalized value in [0, 1].
 // bits 24..32 encode cutoff_angle in degrees (0 = 0°, 255 = 255°). Values above 180°
@@ -115,8 +116,18 @@ struct Lights {
     cluster_factors: vec4<f32>,
     n_directional_lights: u32,
     spot_light_shadowmap_offset: i32,
-    ambient_light_affects_lightmapped_meshes: u32
+    ambient_light_affects_lightmapped_meshes: u32,
+    // 0: this view does not sample point/spot/bar shadow maps.
+    artificial_light_shadows: u32,
+    // 1: directional cascades belong to the window camera. Pick the cascade that
+    // contains the world position instead of this view's depth.
+    shared_directional_shadows: u32,
 };
+
+fn clusterable_shadow_visible(flags: u32, artificial_light_shadows: u32) -> bool {
+    return artificial_light_shadows != 0u
+        && (flags & POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u;
+}
 
 struct Fog {
     base_color: vec4<f32>,

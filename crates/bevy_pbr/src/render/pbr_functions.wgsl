@@ -462,7 +462,7 @@ fn apply_pbr_lighting(
         var shadow: f32 = 1.0;
         var translum_shadow: f32 = 1.0;
         if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
-                && (view_bindings::clusterable_objects.data[light_id].flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
+                && mesh_view_types::clusterable_shadow_visible(view_bindings::clusterable_objects.data[light_id].flags, view_bindings::lights.artificial_light_shadows)) {
             shadow = shadows::fetch_point_shadow(light_id, in.world_position, in.world_normal);
             // Same lookup Bevy uses for the transmitted lobe: flipped normal, so the
             // surface does not shadow its own back side. Thickness is zero here.
@@ -493,7 +493,7 @@ fn apply_pbr_lighting(
         // F0 = vec3<f32>(0.0)
         var transmitted_shadow: f32 = 1.0;
         if ((in.flags & (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)) == (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)
-                && (view_bindings::clusterable_objects.data[light_id].flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
+                && mesh_view_types::clusterable_shadow_visible(view_bindings::clusterable_objects.data[light_id].flags, view_bindings::lights.artificial_light_shadows)) {
             transmitted_shadow = shadows::fetch_point_shadow(light_id, diffuse_transmissive_lobe_world_position, -in.world_normal);
         }
 
@@ -531,8 +531,7 @@ fn apply_pbr_lighting(
         var shadow: f32 = 1.0;
         var translum_shadow: f32 = 1.0;
         if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
-                && (view_bindings::clusterable_objects.data[light_id].flags &
-                    mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
+                && mesh_view_types::clusterable_shadow_visible(view_bindings::clusterable_objects.data[light_id].flags, view_bindings::lights.artificial_light_shadows)) {
             shadow = shadows::fetch_spot_shadow(
                 light_id,
                 in.world_position,
@@ -571,7 +570,7 @@ fn apply_pbr_lighting(
         // F0 = vec3<f32>(0.0)
         var transmitted_shadow: f32 = 1.0;
         if ((in.flags & (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)) == (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)
-                && (view_bindings::clusterable_objects.data[light_id].flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
+                && mesh_view_types::clusterable_shadow_visible(view_bindings::clusterable_objects.data[light_id].flags, view_bindings::lights.artificial_light_shadows)) {
             transmitted_shadow = shadows::fetch_spot_shadow(
                 light_id,
                 diffuse_transmissive_lobe_world_position,
@@ -606,8 +605,7 @@ fn apply_pbr_lighting(
         var shadow: f32 = 1.0;
         var translum_shadow: f32 = 1.0;
         if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
-                && (view_bindings::clusterable_objects.data[light_id].flags &
-                    mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
+                && mesh_view_types::clusterable_shadow_visible(view_bindings::clusterable_objects.data[light_id].flags, view_bindings::lights.artificial_light_shadows)) {
             shadow = shadows::fetch_spot_shadow(
                 light_id,
                 in.world_position,
@@ -637,7 +635,7 @@ fn apply_pbr_lighting(
 #ifdef STANDARD_MATERIAL_DIFFUSE_TRANSMISSION
         var transmitted_shadow: f32 = 1.0;
         if ((in.flags & (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)) == (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)
-                && (view_bindings::clusterable_objects.data[light_id].flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
+                && mesh_view_types::clusterable_shadow_visible(view_bindings::clusterable_objects.data[light_id].flags, view_bindings::lights.artificial_light_shadows)) {
             transmitted_shadow = shadows::fetch_spot_shadow(
                 light_id,
                 diffuse_transmissive_lobe_world_position,

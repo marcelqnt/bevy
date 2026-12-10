@@ -47,6 +47,11 @@ pub use spot_light::{
 };
 mod bar_light;
 pub use bar_light::{update_bar_light_frusta, BarLight};
+
+/// Point or spot light that belongs to scenery. Reflection views can drop its
+/// shadow without dropping vehicle-light shadows.
+#[derive(Component, Default, Clone, Copy)]
+pub struct SceneryLight;
 mod directional_light;
 pub use directional_light::{
     update_directional_light_frusta, DirectionalLight, DirectionalLightShadowMap,
@@ -712,13 +717,13 @@ pub fn check_point_light_mesh_visibility(
                 );
 
                 for entities in spot_visible_entities_queue.iter_mut() {
-                    visible_entities.append(entities);
-
-                    // Remove any entities that were discovered to be visible
-                    // from the `PreviousVisibleEntities` resource.
-                    for entity in entities {
+                    // `append` drains the source. Drop these casters from the
+                    // previous-visible set first, or meshes outside the camera
+                    // stay in it and are hidden again on the next frame.
+                    for entity in entities.iter() {
                         previous_visible_entities.remove(entity);
                     }
+                    visible_entities.append(entities);
                 }
 
                 shrink_entities(visible_entities.deref_mut());
@@ -795,11 +800,10 @@ pub fn check_point_light_mesh_visibility(
                 );
 
                 for entities in spot_visible_entities_queue.iter_mut() {
-                    visible_entities.append(entities);
-
-                    for entity in entities {
+                    for entity in entities.iter() {
                         previous_visible_entities.remove(entity);
                     }
+                    visible_entities.append(entities);
                 }
 
                 shrink_entities(visible_entities.deref_mut());

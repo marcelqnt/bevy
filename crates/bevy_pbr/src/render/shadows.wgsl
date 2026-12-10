@@ -189,7 +189,32 @@ fn sample_directional_cascade(
     return sample_shadow_map(light_local.xy, light_local.z, array_index, texel_size);
 }
 
+fn fetch_shared_directional_shadow(light_id: u32, frag_position: vec4<f32>, surface_normal: vec3<f32>) -> f32 {
+    let light = &view_bindings::lights.directional_lights[light_id];
+    for (var cascade_index: u32 = 0u; cascade_index < (*light).num_cascades; cascade_index = cascade_index + 1u) {
+        let cascade = &(*light).cascades[cascade_index];
+        let normal_offset = (*light).shadow_normal_bias * (*cascade).texel_size * surface_normal.xyz;
+        let depth_offset = (*light).shadow_depth_bias * (*light).direction_to_light.xyz;
+        let offset_position = vec4<f32>(frag_position.xyz + normal_offset + depth_offset, frag_position.w);
+        let light_local = world_to_directional_light_local(light_id, cascade_index, offset_position);
+        if (light_local.w == 0.0) {
+            continue;
+        }
+        let array_index = i32((*light).depth_texture_base_index + cascade_index);
+        let texel_size = (*cascade).texel_size;
+        if ((*light).soft_shadow_size > 0.0) {
+            return sample_shadow_map_pcss(
+                light_local.xy, light_local.z, array_index, texel_size, (*light).soft_shadow_size);
+        }
+        return sample_shadow_map(light_local.xy, light_local.z, array_index, texel_size);
+    }
+    return 1.0;
+}
+
 fn fetch_directional_shadow(light_id: u32, frag_position: vec4<f32>, surface_normal: vec3<f32>, view_z: f32) -> f32 {
+    if (view_bindings::lights.shared_directional_shadows != 0u) {
+        return fetch_shared_directional_shadow(light_id, frag_position, surface_normal);
+    }
     let light = &view_bindings::lights.directional_lights[light_id];
     let cascade_index = get_cascade_index(light_id, view_z);
 

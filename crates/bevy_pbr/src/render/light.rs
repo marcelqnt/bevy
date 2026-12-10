@@ -26,8 +26,9 @@ use bevy_light::SunDisk;
 use bevy_light::{
     spot_light_clip_from_view, spot_light_world_from_view, AmbientLight, CascadeShadowConfig,
     BarLight, Cascades, DirectionalLight, DirectionalLightShadowMap, NotShadowCaster, PointLight,
-    PointLightShadowMap, ShadowFilteringMethod, SpotLight, VolumetricLight,
+    PointLightShadowMap, SceneryLight, ShadowFilteringMethod, SpotLight, VolumetricLight,
 };
+use bevy_render::extract_component::ExtractComponent;
 use bevy_camera::NormalizedRenderTarget;
 use bevy_render::camera::ExtractedCamera;
 use bevy_math::{ops, Mat4, UVec4, Vec3, Vec3Swizzles, Vec4, Vec4Swizzles};
@@ -93,7 +94,19 @@ pub struct ExtractedPointLight {
     pub cutoff_angle: f32,
     pub falloff_start: f32,
     pub falloff_exponent: f32,
+    /// Scenery object light, as opposed to a vehicle light.
+    pub scenery_light: bool,
 }
+
+/// Reflection view that must not sample point, spot, or bar shadow maps.
+/// Directional sun shadows stay available.
+#[derive(Component, Clone, Copy, ExtractComponent)]
+pub struct SkipArtificialLightShadows;
+
+/// Camera whose only job is to fill point and spot shadow maps before reflection
+/// cameras render. It has no color target.
+#[derive(Component, Clone, Copy, ExtractComponent)]
+pub struct PointSpotShadowAtlasCamera;
 
 #[derive(Component, Debug)]
 pub struct ExtractedDirectionalLight {
@@ -130,6 +143,7 @@ bitflags::bitflags! {
         const AFFECTS_LIGHTMAPPED_MESH_DIFFUSE  = 1 << 3;
         const BAR_LIGHT                         = 1 << 4;
         const USES_BACKED_SHADOWS               = 1 << 5;
+        const SCENERY_LIGHT                     = 1 << 6;
         const NONE                              = 0;
         const UNINITIALIZED                     = 0xFFFF;
     }
@@ -199,6 +213,11 @@ pub struct GpuLights {
     // offset from spot light's light index to spot light's shadow map index
     spot_light_shadowmap_offset: i32,
     ambient_light_affects_lightmapped_meshes: u32,
+    /// `1` when this view samples point, spot, and bar shadow maps.
+    artificial_light_shadows: u32,
+    /// `1` when directional cascades were rendered by the window camera.
+    /// The shadow lookup then picks a cascade by world position.
+    shared_directional_shadows: u32,
 }
 
 // NOTE: When running bevy on Adreno GPU chipsets in WebGL, any value above 1 will result in a crash
@@ -331,6 +350,7 @@ pub fn extract_lights(
             &ViewVisibility,
             &CubemapFrusta,
             Option<&VolumetricLight>,
+            Has<SceneryLight>,
         )>,
     >,
     spot_lights: Extract<
@@ -343,6 +363,7 @@ pub fn extract_lights(
             &ViewVisibility,
             &Frustum,
             Option<&VolumetricLight>,
+            Has<SceneryLight>,
         )>,
     >,
     bar_lights: Extract<
@@ -355,6 +376,7 @@ pub fn extract_lights(
             &ViewVisibility,
             &Frustum,
             Option<&VolumetricLight>,
+            Has<SceneryLight>,
         )>,
     >,
     directional_lights: Extract<
@@ -431,6 +453,7 @@ pub fn extract_lights(
             view_visibility,
             frusta,
             volumetric_light,
+            scenery_light,
         )) = point_lights.get(entity)
         else {
             continue;
@@ -478,6 +501,7 @@ pub fn extract_lights(
             cutoff_angle: 0.0,
             falloff_start: point_light.falloff_start,
             falloff_exponent: point_light.falloff_exponent,
+            scenery_light,
         };
         point_lights_values.push((
             render_entity,
@@ -504,6 +528,7 @@ pub fn extract_lights(
             view_visibility,
             frustum,
             volumetric_light,
+            scenery_light,
         )) = spot_lights.get(entity)
         {
             if !view_visibility.get() {
@@ -553,6 +578,7 @@ pub fn extract_lights(
                         cutoff_angle: spot_light.cutoff_angle,
                         falloff_start: spot_light.falloff_start,
                         falloff_exponent: spot_light.falloff_exponent,
+                        scenery_light,
                     },
                     render_visible_entities,
                     *frustum,
@@ -571,6 +597,7 @@ pub fn extract_lights(
             view_visibility,
             frustum,
             volumetric_light,
+            scenery_light,
         )) = bar_lights.get(entity)
         {
             if !view_visibility.get() {
@@ -614,6 +641,7 @@ pub fn extract_lights(
                         cutoff_angle: spot_light.cutoff_angle,
                         falloff_start: spot_light.falloff_start,
                         falloff_exponent: spot_light.falloff_exponent,
+                        scenery_light,
                     },
                     render_visible_entities,
                     *frustum,
@@ -827,6 +855,9 @@ pub struct ViewLightsUniformOffset {
 #[derive(Resource, Default)]
 pub struct LightMeta {
     pub view_gpu_lights: DynamicUniformBuffer<GpuLights>,
+    /// Sun cascades rendered by the window camera. Reflection views run before
+    /// this frame's sun pass and sample the maps from the previous frame.
+    rendered_directional_lights: [GpuDirectionalLight; MAX_DIRECTIONAL_LIGHTS],
 }
 
 #[derive(Component)]
@@ -847,11 +878,12 @@ pub enum LightEntity {
 /// Offscreen cameras (cubemap faces, mirrors, render targets) must not render shadow
 /// maps: they share global shadow-map atlases with the main view and would overwrite
 /// them frame-to-frame when cameras are activated round-robin.
-fn renders_shadow_maps_for_view(camera: &ExtractedCamera) -> bool {
-    matches!(
-        camera.target,
-        Some(NormalizedRenderTarget::Window(_))
-    )
+fn renders_shadow_maps_for_view(camera: &ExtractedCamera, point_spot_atlas: bool) -> bool {
+    point_spot_atlas
+        || matches!(
+            camera.target,
+            Some(NormalizedRenderTarget::Window(_))
+        )
 }
 
 pub fn prepare_lights(
@@ -870,6 +902,8 @@ pub fn prepare_lights(
             Has<NoIndirectDrawing>,
             Option<&AmbientLight>,
             &ExtractedCamera,
+            Has<PointSpotShadowAtlasCamera>,
+            Has<SkipArtificialLightShadows>,
         ),
         With<Camera3d>,
     >,
@@ -898,6 +932,7 @@ pub fn prepare_lights(
 ) {
     let views_iter = views.iter();
     let views_count = views_iter.len();
+    let mut rendered_directional_lights = light_meta.rendered_directional_lights;
     let Some(mut view_gpu_lights_writer) =
         light_meta
             .view_gpu_lights
@@ -1073,6 +1108,9 @@ pub fn prepare_lights(
         if light.uses_backed_shadows {
             flags |= PointLightFlags::USES_BACKED_SHADOWS;
         }
+        if light.scenery_light {
+            flags |= PointLightFlags::SCENERY_LIGHT;
+        }
 
         let (light_custom_data, spot_light_tan_angle, bar_light_data) = match light.spot_light_angles {
             Some((inner, outer)) => {
@@ -1173,12 +1211,14 @@ pub fn prepare_lights(
         _no_indirect_drawing,
         _maybe_ambient_override,
         extracted_camera,
+        point_spot_atlas,
+        _skip_artificial_light_shadows,
     ) in sorted_cameras
         .0
         .iter()
         .filter_map(|sorted_camera| views.get(sorted_camera.entity).ok())
     {
-        if !renders_shadow_maps_for_view(extracted_camera) {
+        if !renders_shadow_maps_for_view(extracted_camera, point_spot_atlas) {
             continue;
         }
 
@@ -1316,6 +1356,8 @@ pub fn prepare_lights(
         no_indirect_drawing,
         maybe_ambient_override,
         extracted_camera,
+        point_spot_atlas,
+        skip_artificial_light_shadows,
     ) in sorted_cameras
         .0
         .iter()
@@ -1323,7 +1365,14 @@ pub fn prepare_lights(
     {
         live_views.insert(entity);
 
-        let render_shadow_maps = renders_shadow_maps_for_view(extracted_camera);
+        let render_shadow_maps = renders_shadow_maps_for_view(extracted_camera, point_spot_atlas);
+        let is_window = matches!(
+            extracted_camera.target,
+            Some(NormalizedRenderTarget::Window(_))
+        );
+        // Reflection cameras run before the window camera's sun pass. They sample
+        // the cascades that camera rendered last frame, and do not draw their own.
+        let sample_shared_sun = !is_window && !point_spot_atlas;
         let view_layers = maybe_layers.unwrap_or_default();
         let mut view_lights = Vec::new();
         let mut view_occlusion_culling_lights = Vec::new();
@@ -1366,8 +1415,16 @@ pub fn prepare_lights(
                 flags |= DirectionalLightFlags::VOLUMETRIC;
             }
 
-            // Shadow enabled lights are second
+            // Shadow enabled lights are second.
+            // Views that do not render shadow maps still sample the window camera's
+            // sun cascades. They must not allocate their own cascade layers.
+            let previous_directional = rendered_directional_lights[index];
+            let previous_sun_shadows = (previous_directional.flags
+                & DirectionalLightFlags::SHADOWS_ENABLED.bits())
+                != 0
+                && previous_directional.num_cascades > 0;
             let mut num_cascades = 0;
+            let mut shared_cascades = false;
             if light.shadows_enabled && render_shadow_maps {
                 let cascades = light
                     .cascade_shadow_config
@@ -1381,6 +1438,9 @@ pub fn prepare_lights(
                     flags |= DirectionalLightFlags::SHADOWS_ENABLED;
                     num_cascades += cascades;
                 }
+            } else if light.shadows_enabled && sample_shared_sun && previous_sun_shadows {
+                flags |= DirectionalLightFlags::SHADOWS_ENABLED;
+                shared_cascades = true;
             }
 
             if light.affects_lightmapped_mesh_diffuse {
@@ -1391,20 +1451,49 @@ pub fn prepare_lights(
             }
 
             gpu_directional_lights[index] = GpuDirectionalLight {
-                // Filled in later.
-                cascades: [GpuDirectionalCascade::default(); MAX_CASCADES_PER_LIGHT],
+                // Filled in later for views that render their own cascades.
+                // Shared views copy the window camera's cascades from last frame.
+                cascades: if shared_cascades {
+                    previous_directional.cascades
+                } else {
+                    [GpuDirectionalCascade::default(); MAX_CASCADES_PER_LIGHT]
+                },
                 // premultiply color by illuminance
                 // we don't use the alpha at all, so no reason to multiply only [0..3]
                 color: Vec4::from_slice(&light.color.to_f32_array()) * light.illuminance,
                 // direction is negated to be ready for N.L
                 dir_to_light: light.transform.back().into(),
                 flags: flags.bits(),
-                soft_shadow_size: light.soft_shadow_size.unwrap_or_default(),
-                shadow_depth_bias: light.shadow_depth_bias,
-                shadow_normal_bias: light.shadow_normal_bias,
-                num_cascades: num_cascades as u32,
-                cascades_overlap_proportion: light.cascade_shadow_config.overlap_proportion,
-                depth_texture_base_index: num_directional_cascades_enabled_for_this_view as u32,
+                soft_shadow_size: if shared_cascades {
+                    previous_directional.soft_shadow_size
+                } else {
+                    light.soft_shadow_size.unwrap_or_default()
+                },
+                shadow_depth_bias: if shared_cascades {
+                    previous_directional.shadow_depth_bias
+                } else {
+                    light.shadow_depth_bias
+                },
+                shadow_normal_bias: if shared_cascades {
+                    previous_directional.shadow_normal_bias
+                } else {
+                    light.shadow_normal_bias
+                },
+                num_cascades: if shared_cascades {
+                    previous_directional.num_cascades
+                } else {
+                    num_cascades as u32
+                },
+                cascades_overlap_proportion: if shared_cascades {
+                    previous_directional.cascades_overlap_proportion
+                } else {
+                    light.cascade_shadow_config.overlap_proportion
+                },
+                depth_texture_base_index: if shared_cascades {
+                    previous_directional.depth_texture_base_index
+                } else {
+                    num_directional_cascades_enabled_for_this_view as u32
+                },
                 sun_disk_angular_size: light.sun_disk_angular_size,
                 sun_disk_intensity: light.sun_disk_intensity,
                 mask: light.mask,
@@ -1436,6 +1525,8 @@ pub fn prepare_lights(
                 - point_light_count as i32,
             ambient_light_affects_lightmapped_meshes: ambient_light.affects_lightmapped_meshes
                 as u32,
+            artificial_light_shadows: u32::from(!skip_artificial_light_shadows),
+            shared_directional_shadows: u32::from(sample_shared_sun),
         };
 
         // TODO: this should select lights based on relevance to the view instead of the first ones that show up in a query
@@ -1684,8 +1775,11 @@ pub fn prepare_lights(
 
             let gpu_light = &mut gpu_lights.directional_lights[light_index];
 
-            // Only deal with cascades when shadows are enabled.
-            if (gpu_light.flags & DirectionalLightFlags::SHADOWS_ENABLED.bits()) == 0u32 {
+            // Shared sun shadows are already copied from the window camera.
+            // Spawning cascade views here would clear those maps.
+            if sample_shared_sun
+                || (gpu_light.flags & DirectionalLightFlags::SHADOWS_ENABLED.bits()) == 0u32
+            {
                 if let Some(entities) = light_view_entities.remove(&entity) {
                     despawn_entities(&mut commands, entities);
                 }
@@ -1818,6 +1912,10 @@ pub fn prepare_lights(
             }
         }
 
+        if is_window {
+            rendered_directional_lights = gpu_lights.directional_lights;
+        }
+
         commands.entity(entity).insert((
             ViewShadowBindings {
                 point_light_depth_texture: point_light_depth_texture.texture.clone(),
@@ -1843,6 +1941,9 @@ pub fn prepare_lights(
                 ));
         }
     }
+
+    drop(view_gpu_lights_writer);
+    light_meta.rendered_directional_lights = rendered_directional_lights;
 
     // Despawn light-view entities for views that no longer exist
     for mut entities in &mut light_view_entities {

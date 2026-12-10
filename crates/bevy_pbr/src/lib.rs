@@ -140,6 +140,7 @@ use bevy_render::{
         Extent3d, TextureDataOrder, TextureDescriptor, TextureDimension, TextureFormat,
         TextureUsages,
     },
+    extract_component::ExtractComponentPlugin,
     sync_component::SyncComponentPlugin,
     ExtractSchedule, Render, RenderApp, RenderDebugFlags, RenderStartup, RenderSystems,
 };
@@ -212,7 +213,11 @@ impl Plugin for PbrPlugin {
         // Setup dummy shaders for when MeshletPlugin is not used to prevent shader import errors.
         load_shader_library!(app, "meshlet/dummy_visibility_buffer_resolve.wgsl");
 
-        app.register_asset_reflect::<StandardMaterial>()
+        app.add_plugins((
+            ExtractComponentPlugin::<SkipArtificialLightShadows>::default(),
+            ExtractComponentPlugin::<PointSpotShadowAtlasCamera>::default(),
+        ))
+        .register_asset_reflect::<StandardMaterial>()
             .init_resource::<DefaultOpaqueRendererMethod>()
             .add_plugins((
                 MeshRenderPlugin {
